@@ -1,0 +1,88 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Bring up an IPsec connection whose gateway asks for an emailed/SMS one-time
+# code, prompting for that code on the terminal.
+#
+#   ipsec-otp-connect <connection-name>
+#
+# The xauth-otp charon plugin publishes the gateway's prompt to a file and
+# blocks on a FIFO; this script watches for the prompt, asks you on the
+# terminal, and feeds the answer back.
+set -uo pipefail
+
+if [ $# -lt 1 ] || [ "$1" = -h ] || [ "$1" = --help ]; then
+	echo "usage: ipsec-otp-connect <connection-name>" >&2
+	echo "       the connection is one defined in /etc/ipsec.conf" >&2
+	exit 1
+fi
+
+CONN="$1"
+PROMPT="${XAUTH_OTP_PROMPT:-/run/charon.otp-prompt}"
+FIFO="${XAUTH_OTP_FIFO:-/run/charon.otp-code}"
+IPSEC="${IPSEC:-/usr/sbin/ipsec}"
+
+if [ "$(id -u)" != 0 ]; then
+	exec sudo -- "$0" "$@"
+fi
+
+if [ ! -x "$IPSEC" ]; then
+	echo "ipsec not found at $IPSEC" >&2
+	exit 1
+fi
+if [ ! -e /usr/lib/ipsec/plugins/libstrongswan-xauth-otp.so ]; then
+	echo "xauth-otp plugin is not installed; run install.sh first" >&2
+	exit 1
+fi
+
+RC_FILE=$(mktemp)
+UP_PID=""
+
+cleanup()
+{
+	if [ -n "$UP_PID" ] && kill -0 "$UP_PID" 2>/dev/null; then
+		kill "$UP_PID" 2>/dev/null
+	fi
+	rm -f "$RC_FILE"
+}
+trap 'echo; echo "interrupted"; cleanup; exit 130' INT TERM
+
+# start from a known state, and drop a prompt left behind by an earlier run
+"$IPSEC" down "$CONN" >/dev/null 2>&1
+rm -f "$PROMPT"
+
+echo "connecting '$CONN' ..."
+{ "$IPSEC" up "$CONN"; echo $? > "$RC_FILE"; } &
+UP_PID=$!
+
+while [ ! -s "$RC_FILE" ]; do
+	if [ -f "$PROMPT" ]; then
+		msg=$(cat "$PROMPT" 2>/dev/null)
+		printf '\a\n\033[1;33m>>> %s: \033[0m' "${msg:-Passcode}" > /dev/tty
+		IFS= read -r code < /dev/tty
+		if ! timeout 10 bash -c 'printf "%s\n" "$1" > "$2"' _ "$code" "$FIFO"
+		then
+			echo "could not hand the code to charon (it may have timed out)" >&2
+		fi
+		unset code
+		# let the daemon consume this prompt before watching for the next one
+		for _ in $(seq 1 25); do
+			[ -f "$PROMPT" ] || break
+			sleep 0.2
+		done
+	fi
+	sleep 0.2
+done
+
+wait "$UP_PID" 2>/dev/null
+rc=$(cat "$RC_FILE")
+UP_PID=""
+rm -f "$RC_FILE"
+
+if [ "$rc" = 0 ]; then
+	echo
+	"$IPSEC" status "$CONN"
+else
+	echo "connection failed (exit $rc)" >&2
+	echo "logs: journalctl -u strongswan-starter -n 60 --no-pager" >&2
+fi
+exit "$rc"

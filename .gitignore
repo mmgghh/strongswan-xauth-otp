@@ -1,0 +1,4 @@
+*.o
+*.so
+test_xauth_otp
+.built-for
