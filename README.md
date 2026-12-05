@@ -1,132 +1,58 @@
-# xauth-otp
+# strongSwan XAuth OTP for IKEv1 IPsec VPNs
 
-A strongSwan client plugin that answers the interactive one-time code an IPsec
-gateway asks for after the XAuth username and password — the second factor that
-FortiGate sends as `XAUTH_PASSCODE` with a prompt like "Email Code" or "SMS
-Token".
+The `xauth-otp` strongSwan client plugin prompts Linux VPN users for a one-time
+passcode after their IKEv1 XAuth username and password. It handles gateway
+challenges such as FortiGate `XAUTH_PASSCODE` requests with an “Email Code” or
+“SMS Token” prompt.
 
-Stock strongSwan cannot do this, so enabling 2FA on such a gateway typically
-locks Linux clients out entirely while the vendor's own client keeps working.
-This plugin closes that gap without patching or replacing any distribution
-package.
+Use it with an existing strongSwan XAuth client connection on Debian 12 when
+the gateway requires a second interactive code. The `ipsec-otp-connect` wrapper
+shows the gateway prompt in the terminal and passes your response to charon.
 
-## The problem
+## Features
 
-When a gateway turns on OTP-based two-factor authentication over IKEv1 XAuth,
-strongSwan negotiates the SA, receives the second challenge, and even logs it —
-and then answers with nothing:
-
-```
-parsed TRANSACTION request 1268028135 [ HASH CPRQ(X_TYPE X_CODE X_MSG) ]
-XAuth message: Email Code
-generating TRANSACTION response 1268028135 [ HASH CP ]      <-- empty reply
-...
-peer did not initiate expected exchange, reestablishing IKE_SA
-establishing connection 'example' failed
-```
-
-The cause is a single unhandled case in strongSwan's stock client plugin,
-`src/libcharon/plugins/xauth_generic/xauth_generic.c`:
-
-```c
-case XAUTH_USER_NAME:      ...
-case XAUTH_NEXT_PIN:       /* FALL */
-case XAUTH_USER_PASSWORD:  ...   /* looked up in ipsec.secrets */
-default: break;                  /* XAUTH_PASSCODE (X_CODE) lands here */
-```
-
-`xauth-generic` only knows credentials it can read from disk, so the passcode
-attribute is skipped, the gateway receives a `CFG_REPLY` with no attributes and
-abandons the exchange.
-
-This is worth stating clearly, because the failure is usually misdiagnosed as a
-protocol limitation: **IKEv1 XAuth is not the problem, and neither is the
-crypto.** The exchange, including modern proposals such as
-`AES_CBC_256/HMAC_SHA2_384_192/PRF_HMAC_SHA2_384/ECP_521`, works fine. What is
-missing is a code path for `XAUTH_PASSCODE` and a way to get a value that only
-exists at connect time into a daemon that has no terminal.
-
-## What this does
-
-`xauth-otp` is a drop-in replacement for `xauth-generic` on the client side:
-
-- **Username and password** — unchanged, read from `ipsec.secrets` exactly as
-  before. If no secret is stored, it prompts instead of failing.
-- **`XAUTH_PASSCODE`, `XAUTH_CHALLENGE`, `XAUTH_ANSWER`** — publishes the
-  gateway's prompt text to `/run/charon.otp-prompt`, blocks on the FIFO
-  `/run/charon.otp-code` for up to 90 seconds, and replies using the same
-  attribute type the gateway asked for.
-
-`ipsec-otp-connect` is a small wrapper: it runs `ipsec up`, watches for the
-prompt file, asks you on the terminal, and writes your answer to the FIFO.
-
-```
-$ sudo ipsec-otp-connect corp-vpn
-connecting 'corp-vpn' ...
-initiating Aggressive Mode IKE_SA corp-vpn[1] to vpn.example.com
-...
-XAuth message: Email Code
-
->>> Email Code: 824193
-
-Security Associations (1 up, 0 connecting)
-```
+- Reads stored XAuth credentials from `ipsec.secrets` and prompts for missing
+  credentials.
+- Handles `XAUTH_PASSCODE`, `XAUTH_CHALLENGE`, and `XAUTH_ANSWER`, returning
+  the response in the attribute type requested by the gateway.
+- Uses a local prompt file and FIFO to pass the response from the terminal to
+  charon. The default response timeout is 90 seconds.
 
 ## Requirements
 
-- Debian 12 (bookworm) or a derivative, with strongSwan 5.9.x from the
-  distribution
+- Debian 12 (bookworm) with the distribution’s strongSwan 5.9.x packages
 - `gcc`, `make`, and a `deb-src` line in your apt sources
 - An IKEv1 connection using XAuth client authentication (`leftauth2=xauth`)
 
-No build-dependencies beyond a compiler are needed: the build fetches the
-strongSwan source matching your installed packages purely for its headers.
+The bootstrap script expects an enabled APT source entry beginning with
+`deb-src`. It fetches and configures the strongSwan source to prepare the build
+headers. Build against the strongSwan version installed on the client.
 
-Other distributions are not packaged here, but nothing in the plugin itself is
-Debian-specific except the install script's paths and the AppArmor note below.
-
-## Install
+## Install and connect
 
 ```bash
-./bootstrap-src.sh     # fetch + configure strongSwan sources (headers only)
+git clone https://github.com/mmgghh/strongswan-xauth-otp.git
+cd strongswan-xauth-otp
+./bootstrap-src.sh
 make
-make test              # optional but recommended
+make test
 sudo ./install.sh
+sudo ipsec-otp-connect corp-vpn
 ```
 
-`install.sh` installs the plugin into `/usr/lib/ipsec/plugins/`, the wrapper
-into `/usr/local/sbin/`, writes `/etc/strongswan.d/charon/xauth-otp.conf` and a
-`systemd-tmpfiles` rule for the FIFO, restarts strongSwan, and verifies that
-charon actually loaded the plugin.
+Replace `corp-vpn` with the connection name in your `/etc/ipsec.conf`. Enter the
+one-time code when the terminal displays the gateway’s prompt.
 
-It also sets `load = no` for the stock `xauth-generic` plugin, keeping a
-timestamped backup. That is deliberate: `xauth-otp` registers itself under the
-XAuth method name `generic` as well as `otp`, so an existing `leftauth2=xauth`
-in `/etc/ipsec.conf` keeps working with no configuration change. Disabling the
-stock plugin keeps the choice between the two unambiguous.
+The installer adds the plugin and wrapper, creates the FIFO through
+`systemd-tmpfiles`, and restarts `strongswan-starter`. It backs up and disables
+an existing `xauth-generic` configuration because the two plugins register the
+same XAuth method. Existing `leftauth2=xauth` connections use that method.
 
-Verify at any time with:
+Verify the plugin is loaded:
 
 ```bash
 sudo ipsec listplugins | tr ' ' '\n' | grep xauth
 ```
-
-## Usage
-
-```bash
-sudo ipsec-otp-connect <connection-name>
-```
-
-Or drive it yourself — while charon is waiting, the prompt and FIFO are just
-files:
-
-```bash
-cat /run/charon.otp-prompt              # what the gateway is asking for
-echo 824193 | sudo tee /run/charon.otp-code
-```
-
-That second form is what to use from a script, a desktop notification handler,
-or anything else that can produce the code.
 
 ## Configuration
 
@@ -143,35 +69,9 @@ Raising `timeout` beyond the gateway's own XAuth timeout gains nothing — the
 gateway will have abandoned the exchange first. While the plugin waits it
 occupies one charon worker thread (of 16 by default).
 
-### Why the paths are named `/run/charon.*`
-
-On Debian, charon runs under AppArmor
-(`/etc/apparmor.d/usr.lib.ipsec.charon`), and its only write rule below `/run`
-is `/run/charon.* rw`. Anything else — including a directory of its own — is
-refused with `Permission denied` even though charon runs as root. Using names
-the shipped policy already permits means this tool never has to weaken the
-confinement of a network-facing daemon.
-
-If you point `fifo` or `prompt` somewhere else, add a matching rule to
-`/etc/apparmor.d/local/usr.lib.ipsec.charon`:
-
-```
-/run/my-otp-dir/ rw,
-/run/my-otp-dir/** rw,
-```
-
-then `systemctl reload apparmor`.
-
-## Security notes
-
-- The FIFO is `0600 root:root` on tmpfs, recreated at boot by
-  `/etc/tmpfiles.d/xauth-otp.conf`. Only root can supply a code, which is why
-  the wrapper elevates via `sudo`.
-- The code is wiped from memory once sent and is never written to disk. The
-  prompt file holds only the gateway's message, not the code.
-- A stale code left in the FIFO by an abandoned attempt is drained before each
-  new wait, so an old value cannot be submitted by accident.
-- The plugin does not relax any AppArmor rule, capability or privilege setting.
+Debian’s charon AppArmor profile permits the default `/run/charon.*` paths. If
+you change them, review the client’s local AppArmor policy. The default FIFO is
+root-owned with mode `0600`. The prompt file contains the gateway’s message.
 
 ## Tests
 
@@ -180,11 +80,9 @@ make test
 ```
 
 The smoke test loads the built `.so` against the strongSwan libraries actually
-installed in `/usr/lib/ipsec` — so an ABI mismatch surfaces there rather than
-inside charon — replays the exact `CPRQ(X_TYPE X_CODE X_MSG)` a FortiGate
-sends, feeds a code through the FIFO from a helper process, and asserts the
-reply carries it back as `X_CODE`. It also asserts that an unanswered prompt
-ends in `FAILED` at the timeout instead of blocking a worker forever.
+installed in `/usr/lib/ipsec` to check ABI compatibility. It sends a
+FortiGate-style `CPRQ(X_TYPE X_CODE X_MSG)` challenge and checks both the
+passcode reply and the timeout path.
 
 ## Troubleshooting
 
@@ -198,7 +96,7 @@ journalctl -u strongswan-starter -f
 | `xauth-otp: no passcode received within 90s` | nothing was written to the FIFO; check that `/run/charon.otp-prompt` appears during a connect |
 | `unable to create ... Permission denied`, charon running as root | an AppArmor denial — keep the paths under `/run/charon.*` |
 | plugin missing from `ipsec listplugins` | usually a version mismatch after a strongSwan upgrade; rebuild |
-| gateway rejects a correct code | it may expect `XAUTH_ANSWER` rather than `XAUTH_PASSCODE`; the reply mirrors whatever the gateway requests, so compare against the `parsed TRANSACTION request` lines |
+| Empty response to `XAUTH_PASSCODE` | Check that `xauth-otp` loaded and handles the connection’s XAuth method |
 
 ## After a strongSwan upgrade
 
@@ -222,7 +120,7 @@ Removes the plugin, wrapper, config and tmpfiles rule, and restores the stock
 
 ## Contributing
 
-Issues and pull requests are welcome — particularly reports from gateways other 
+Issues and pull requests are welcome — particularly reports from gateways other
 than FortiGate, which may use `XAUTH_CHALLENGE` or `XAUTH_ANSWER` differently.
 When reporting a failure, include the `parsed TRANSACTION request` and
 `generating TRANSACTION response` lines from `journalctl -u strongswan-starter`,
